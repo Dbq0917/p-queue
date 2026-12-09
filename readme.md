@@ -857,6 +857,101 @@ const queue = new PQueue({queueClass: FifoQueue});
 
 `p-queue` calls these methods to add, take, count, reorder, and remove tasks.
 
+## Flow ledger: durable, mergeable accounting for queues
+
+`PQueue` tells you how many tasks are waiting *right now*. That number resets when the queue drains and has no memory across midnight, so it cannot answer "how many did we dispatch yesterday, how many came back empty, and which latency tier held the slowest batch". The `flow` module adds a separate accounting layer that books every job lifecycle into a daily flow summary (流水汇总): dispatched/handed out (`submitted`, 出手), started (`started`), succeeded (`succeeded`, 成), failed (`failed`, 栽), and empty results (`empty`, 扑空), plus queue wait (`wait`, 排了多久) and service time (`run`, 干又花了多久) in fixed latency tiers with percentiles and the slowest occupied tier.
+
+It is dependency-free, runs on Node.js 22+, and is exported from the package entry:
+
+```ts
+import PQueue, {FlowLedger, instrumentQueue} from 'p-queue';
+
+const ledger = await FlowLedger.create({dir: '.flow-data', shardId: 'shard-0'});
+const queue = new PQueue({concurrency: 8});
+
+// Books enqueue/start/finish and both timings around every `.add()` task.
+const restoreInstrumentation = instrumentQueue(queue, {
+	ledger,
+	// A resolved task can report an empty fetch (扑空) instead of a success.
+	classify: result => (result as {empty?: boolean} | undefined)?.empty ? 'empty' : 'success',
+});
+
+await queue.add(async () => fetchAndParse(job), {id: 'crawl-1'});
+await queue.onIdle();
+
+const today = ledger.summary();
+const yesterday = ledger.summary({day: 'yesterday'}); // or {days: 7}, {from, to}
+
+console.log(today.totals);
+// {submitted: 320, started: 320, succeeded: 248, failed: 27, empty: 45, ...}
+console.log(today.rates.success); // 成 / (成 + 栽)
+console.log(today.run.p99);      // bucket-interpolated 99th percentile, in ms
+console.log(today.run.slowestBucket); // {label: '20ms–50ms', count: 6, ...}
+
+await ledger.close(); // flush the WAL and write the final checkpoint
+restoreInstrumentation(); // optional: put the original `.add()` back
+```
+
+The report defines the rates explicitly: `success` is 成/(成+栽) (the success rate a screenshot would show; 扑空 is not a failure), `hit` is 成/(成+扑空) (fetch hit rate), `completion` is terminal outcomes over 出手, and `yield` is 成/出手. Every percentile is estimated from fixed logarithmic tiers (default boundaries `1, 2, 5, 10, …, 10_000ms`); the estimate stays inside the exact observed min/max, and `slowestBucket` is the highest tier that received a sample, which directly answers "最慢那批卡在哪一档".
+
+### Four shards, one total, counted exactly once
+
+When the work runs as four parallel shards (四摊), give each shard its own `FlowLedger` and route every job by its stable id. `ShardCluster` does this and defaults to four shards with a deterministic FNV-1a route:
+
+```js
+import {ShardCluster} from 'p-queue';
+
+const cluster = await ShardCluster.create({dir: '.flow-data', shardCount: 4});
+
+for (const job of jobs) {
+	const shard = cluster.shards[cluster.route(job.id)]!;
+	instrumentQueue(queues[cluster.route(job.id)], {ledger: shard});
+}
+
+// Partitioned routing means each job belongs to exactly one shard, so the
+// additive snapshot merge is 不重不漏 (no overlap, no gap).
+const report = cluster.summary({day: 'yesterday'});
+await cluster.closeAll();
+```
+
+Two reconciliation paths cover overlapping books and redelivery:
+
+- `mergeSnapshots(snapshots)` adds per-shard aggregate counters and aligns histogram tier counts. This is the online merge of the four independent books.
+- `mergeJournalFiles(paths)` streams the versioned JSONL logs and dedupes facts by their stable id with an exact set, so reading the same log twice or replaying a shard's file counts every fact once. Pass `{identity: 'job-phase'}` to collapse the same `jobId + phase` booked under different shard envelopes (the same matter recorded by four books).
+
+Every fact gets a stable id (`${shard}:${jobId}:${phase}[:${attempt}]` unless `id` is supplied), and recording the same id twice is idempotent (`duplicatesSkipped`).
+
+### Crash recovery and old entries
+
+A persistent ledger (`dir` set) appends one versioned JSON record per fact to `<name>.events.jsonl` and writes an atomic aggregate checkpoint to `<name>.state.json` (temp file plus rename). Writes are batched in a bounded buffer and flushed on a short interval, at batch size, and on `close()`/`flush()`; the hot `record()` path never does disk I/O. On reopen, the checkpoint is hydrated and only WAL records after its `lastSeq` are replayed, so a shard killed and restarted keeps its previous accounts and appends to them. A torn last line is skipped and counted instead of killing recovery.
+
+The on-disk codec is versioned. The current envelope is `{v: 1, seq, id, shard, at, jobId, phase, …}`; the reader also migrates the earliest short-field format (`{t, j, e: 'q'|'s'|'d', ok, empty, w, c}`), and records from a newer major version are skipped rather than guessed. A committed legacy fixture under `test/fixtures/flow/` is exercised by the test suite.
+
+### Online copy and clearing
+
+`ledger.snapshot()` returns a fresh, plain-data `FlowSnapshot` (aggregates plus histogram bins, no per-event records) built synchronously between events, so it is a consistent copy while the service keeps running. `ledger.writeSnapshot(file)` persists it atomically and `FlowLedger.readSnapshot(file)` loads it; snapshots can also be fed to `mergeSnapshots`.
+
+`await ledger.reset()` clears all counters, day buckets, the idempotency cache, the WAL and the checkpoint, and starts a fresh generation; a restart afterwards does not read the old accounts back. Pass `{archiveDir}` to move the previous WAL and checkpoint aside before clearing.
+
+### Bounded memory and the collision policy
+
+The live ledger keeps only counters and a fixed number of histogram bins per local day; it never retains per-event objects, so memory does not grow with the number of events. Additional bounds:
+
+- `dedupCapacity` (default `100_000`) caps the live idempotency LRU; exact cross-book dedup uses a full set only in the offline merge.
+- `maxJournalEntries` (default `5_000_000`, the stated ceiling) caps the current WAL segment; crossing it writes a checkpoint and rotates the log so raw entries stay bounded while aggregates survive.
+- `maxBufferLines` (default `100_000`) bounds the write buffer. Under write pressure, new raw lines are shed and counted in `totals.dropped` while the in-memory summary still folds every fact: when constraints collide, the aggregate stays complete and only a few raw records may be missing, which is the agreed priority. Memory headroom and the throughput stop line are operational thresholds; the accounting hot path is a handful of numeric updates per fact.
+
+### Verification
+
+```sh
+npm run test:flow   # node:test suite for every guarantee above
+npm run demo:flow   # end-to-end story: four shards, dedup, recovery, snapshot, reset, yesterday report
+npm run bench:flow  # throughput and memory budget for the accounting core
+npm run build       # tsc emits dist/ with the new exports
+```
+
+The demo prints a Chinese operations report and ends with `DEMO_OK`; it uses a temporary directory under the OS temp folder and leaves the generated WAL/snapshot paths in its output.
+
 ## FAQ
 
 #### How do the `concurrency` and `intervalCap` options affect each other?

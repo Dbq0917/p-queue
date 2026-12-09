@@ -1,5 +1,5 @@
 import {expectTypeOf} from 'nz';
-import PQueue from '../source/index.js';
+import PQueue, {FlowLedger, ShardCluster, instrumentQueue} from '../source/index.js';
 
 const queue = new PQueue();
 
@@ -34,3 +34,15 @@ queue.removeEventListener('unknown', onCompleted);
 
 // @ts-expect-error: `idle` is a plain `Event`, so a `CustomEvent` listener does not fit.
 queue.addEventListener('idle', onCompleted);
+
+const flowLedger = new FlowLedger({shardId: 'type-check'});
+expectTypeOf(flowLedger.summary().totals.submitted).toBe<number>();
+expectTypeOf(flowLedger.summary({day: 'yesterday'}).rates.success).toBe<number | undefined>();
+expectTypeOf(flowLedger.summary().run.p99).toBe<number | undefined>();
+
+const cluster = new ShardCluster({shardCount: 4});
+expectTypeOf(cluster.route('crawl-1')).toBe<number>();
+expectTypeOf(cluster.shards.length).toBe<number>();
+
+const restoreInstrumentation = instrumentQueue(new PQueue(), {ledger: flowLedger});
+expectTypeOf(restoreInstrumentation).toBe<() => void>();

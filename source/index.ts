@@ -1294,6 +1294,10 @@ export type {Queue, RunFunction} from './queue.js';
 export {default as PriorityQueue} from './priority-queue.js';
 export {type QueueAddOptions, type Options, type TaskOptions} from './options.js';
 
+// Durable multi-shard flow accounting: daily counts, wait/run tier
+// percentiles, exactly-once four-shard merge, WAL recovery and snapshots.
+export * from './flow/index.js';
+
 // Typed event listeners. Only types, the methods are the native ones from `EventTarget`. It must be an interface to merge with the class.
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions
 export default interface PQueue<QueueType extends Queue<RunFunction, EnqueueOptionsType> = PriorityQueue, EnqueueOptionsType extends QueueAddOptions = QueueAddOptions> { // eslint-disable-line @typescript-eslint/naming-convention
