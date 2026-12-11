@@ -1294,6 +1294,10 @@ export type {Queue, RunFunction} from './queue.js';
 export {default as PriorityQueue} from './priority-queue.js';
 export {type QueueAddOptions, type Options, type TaskOptions} from './options.js';
 
+// Strong batch rewrite scheduling: actual-write in-flight accounting,
+// cancellation-aware deadlines, bounded admission and atomic record storage.
+export * from './batch-rewrite/index.js';
+
 // Typed event listeners. Only types, the methods are the native ones from `EventTarget`. It must be an interface to merge with the class.
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions
 export default interface PQueue<QueueType extends Queue<RunFunction, EnqueueOptionsType> = PriorityQueue, EnqueueOptionsType extends QueueAddOptions = QueueAddOptions> { // eslint-disable-line @typescript-eslint/naming-convention

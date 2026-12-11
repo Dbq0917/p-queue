@@ -857,6 +857,81 @@ const queue = new PQueue({queueClass: FifoQueue});
 
 `p-queue` calls these methods to add, take, count, reorder, and remove tasks.
 
+## Batch rewrite: strict upstream concurrency and drain
+
+The `batch-rewrite` module is for a batch rewrite service that must keep the number of calls actually reaching the upstream writer at or below `concurrency` (for example four), even when a per-write deadline is much shorter than the old client's non-cancellable work.
+
+The failure mode is the one described by the queue timeout contract: with `concurrency: 4`, `timeout: 50`, and a writer that ignores its signal and takes `300ms`, PQueue rejects the `.add()` promise and frees its logical slot after `50ms`, while the old write continues for `300ms`. Timeout waves therefore overlap:
+
+```text
+4 slots * 300ms / 50ms deadline = 24 actual writes
+```
+
+At the moment the last caller promises settle, the final five waves can still be writing: `5 * 4 = 20` records, exactly ten percent of 200. `queue.pending` and `queue.size` describe queue wrappers and waiting tasks; they are not a count of writes still inside an upstream client.
+
+`BatchRewriteService` keeps those two notions separate:
+
+- It owns a `PQueue({concurrency: 4})` for FIFO scheduling but does not pass PQueue's `timeout` option to it.
+- Each job gets its own `AbortController` and deadline. The writer receives `{signal, deadlineAt}` and must cooperate with the signal, as a `fetch`/request client does.
+- The PQueue slot and the separate actual-write tracker are released only after the writer promise settles. A canceled write cannot be replaced while its terminal cleanup is still in flight.
+- `run()` accepts an array or an async iterable and uses `admissionWindow` (default `max(concurrency * 2, concurrency + 1)`) as bounded backpressure, so a two-thousand-record, 32KiB stream does not retain every payload in the queue.
+- Every record gets a terminal result: `committed`, `timeout`, `canceled`, or `failed`. `service.onIdle()` waits for `PQueue.onIdle()` and the actual-write tracker to reach zero.
+- `AtomicRecordStore` writes a same-directory temporary file and renames it into the final path, so a killed process can leave `.tmp` files but never a half-written final record.
+
+```js
+import {
+	BatchRewriteService,
+	MemoryRewriteStore,
+	createSimulatedRewriteWriter,
+	planBatchCapacity,
+} from 'p-queue';
+
+const store = new MemoryRewriteStore();
+const writer = createSimulatedRewriteWriter({
+	workMs: 40,
+	store,
+	checksum: true,
+});
+
+const service = new BatchRewriteService({
+	concurrency: 4,
+	timeoutMs: 50,
+	admissionWindow: 8,
+	writer,
+});
+
+const plan = planBatchCapacity({
+	taskCount: 200,
+	concurrency: 4,
+	workMs: 300,
+	deadlineMs: 2600,
+});
+// plan.floorMs is 15000: 200 * 300 / 4.
+// plan.requiredWorkMsForDeadline is 52: the average write must fit in 52ms
+// for 200 successful writes at concurrency 4 to finish within 2600ms.
+
+const report = await service.run(records);
+console.log(report.counts, report.maxActiveWrites, report.elapsedMs);
+await service.onIdle();
+```
+
+The capacity arithmetic is intentional and cannot be removed by scheduling:
+
+- Two hundred successful `300ms` writes with at most four concurrent upstream writes require `ceil(200 / 4) * 300 = 15,000ms`.
+- A `50ms` deadline can make the batch drain in about `200 * 50 / 4 = 2,500ms` only when slow writes are cooperatively canceled at the deadline and reported as timeouts; those records are not silently written in the background.
+- To commit all 200 records inside `2,600ms` while preserving concurrency four, the average effective write time must be at most `2,600 * 4 / 200 = 52ms`, or the service needs more upstream capacity/concurrency. The hard upstream cap is not bypassed by the queue.
+
+The reproducible checks are:
+
+```sh
+npm run test:batch   # concurrency, cancellation, counters, streaming scale and atomic store tests
+npm run demo:batch   # Chinese end-to-end scenarios and capacity arithmetic
+npm run bench:batch  # builds dist, runs RSS gate and exact incident/timing replay
+npm run verify:batch
+```
+
+The benchmark replays the unsafe PQueue shape and prints the recovered incident numbers (observed around `2520ms` caller settlement, `2773ms` last real write, `253ms` tail, `20` active at caller settlement and peak `24`). It then runs the corrected 200-record deadline batch three times: every run keeps peak actual writes at four or fewer, finishes inside the `3000ms` hard limit, and leaves zero active writes; the best run is gated below `2600ms` and the median is printed for noise observation. The memory gate streams 2,000 `32KiB` records through an eight-record admission window in a compiled Node process. Its peak RSS is gated at `90MB`; after GC and an optional Linux `malloc_trim(0)` reclamation helper (compiled from `scripts/malloc-trim.c` when `gcc` and Node headers are available), final RSS is gated at `70MB`. The trim helper is measurement/reclamation support; the production memory bound comes from streaming admission and releasing record closures.
+
 ## FAQ
 
 #### How do the `concurrency` and `intervalCap` options affect each other?

@@ -20,6 +20,11 @@
 		"build": "del-cli dist && tsc",
 		"test": "xo && node --import=tsx/esm --test --test-timeout=60000 test/*.ts && del-cli dist && tsc && nz",
 		"bench": "node --import=tsx/esm --experimental-bench --bench bench.ts",
+		"test:batch": "node --import=tsx/esm --test --test-timeout=60000 test/batch-rewrite.ts",
+		"demo:batch": "node --import=tsx/esm examples/batch-rewrite-demo.ts",
+		"build:batch": "del-cli dist && tsc",
+		"bench:batch": "npm run build:batch && node --expose-gc scripts/batch-rewrite-memory-gate.mjs && node --import=tsx/esm --expose-gc scripts/batch-rewrite-bench.ts",
+		"verify:batch": "npm run test:batch && npm run bench:batch",
 		"prepublishOnly": "npm run build"
 	},
 	"files": [
